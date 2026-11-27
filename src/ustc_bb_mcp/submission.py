@@ -1,4 +1,4 @@
-"""Preview-bound single-file submission; uncertain writes are never retried."""
+"""Preview-bound assignment submission; uncertain writes are never retried."""
 
 import asyncio
 import hashlib
@@ -6,6 +6,7 @@ import json
 import mimetypes
 import secrets
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -17,7 +18,7 @@ from .service import choose
 
 def _snapshot(form: dict, detail) -> str:
     fields = ("course_id", "assignment_id", "attempt_id", "can_submit", "is_group",
-              "file_input", "comment_input", "submit_selector", "receipt_id",
+              "file_input", "file_input_multiple", "comment_input", "submit_selector", "receipt_id",
               "can_start_new_attempt", "new_attempt_selector", "new_attempt_url")
     value = {key: form.get(key) for key in fields}
     value.update(action=safe_public_url(form["action"]),
@@ -25,6 +26,17 @@ def _snapshot(form: dict, detail) -> str:
                  due_at=detail.due_at, status=detail.status,
                  requirements=detail.requirements)
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Attachment:
+    path: Path
+    payload: bytes
+    sha256: str
+
+    def metadata(self):
+        return {"file_path": str(self.path), "filename": self.path.name,
+                "bytes": len(self.payload), "sha256": self.sha256}
 
 
 class Submitter:
@@ -62,41 +74,67 @@ class Submitter:
         if not form.get("can_submit") or not form.get("submit_selector"):
             raise BBError("submission_unavailable", "未发现可用的文件上传及提交表单；可能已截止、已交且不允许再次提交，或页面结构变化。")
 
-    async def submit(self, course: str, assignment: str, file_path: str,
-                     comment: str = "", confirm: bool = False, preview_token: str = "") -> Result:
+    @staticmethod
+    def _read_attachments(paths: list[Path], limit: int) -> list[Attachment]:
+        attachments = []
+        remaining = limit
+        try:
+            for path in paths:
+                if not path.is_file():
+                    raise BBError("file_not_found", f"待提交文件不存在或不是普通文件：{path.name}")
+                size = path.stat().st_size
+                if size <= remaining:
+                    with path.open("rb") as stream:
+                        payload = stream.read(remaining + 1)
+                    size = len(payload)
+                if size > remaining:
+                    total = limit - remaining + size
+                    raise BBError("file_too_large", f"待提交附件总大小超过 {limit} 字节上限。",
+                                  details={"bytes": total, "limit": limit})
+                if size == 0:
+                    raise BBError("file_empty", f"待提交文件为空：{path.name}")
+                remaining -= size
+                attachments.append(Attachment(path, payload, hashlib.sha256(payload).hexdigest()))
+        except OSError as exc:
+            raise BBError("local_io_error", "无法读取待提交文件。") from exc
+        return attachments
+
+    @staticmethod
+    def _validate_attachment_input(form, count):
+        if not form.get("file_input") or (count > 1 and not form.get("file_input_multiple")):
+            raise BBError("attachment_input_unavailable", "当前作业表单不支持所选附件数量。")
+
+    async def submit(self, course: str, assignment: str, file_path: str = "",
+                     comment: str = "", confirm: bool = False, preview_token: str = "",
+                     *, file_paths: list[str] | None = None) -> Result:
         async with self.lock:
             if confirm:
                 pending = self.pending.get(preview_token)
                 if not pending or self.clock() >= pending["expires"]:
                     self.pending.pop(preview_token, None)
                     raise BBError("preview_required", "预览令牌无效或已超过 10 分钟，请重新预览。")
-            path = Path(file_path).expanduser().resolve()
-            if not path.is_file():
-                raise BBError("file_not_found", "待提交文件不存在或不是普通文件。")
-            limit = self.service.settings.max_upload_bytes
-            try:
-                size = path.stat().st_size
-                if size > limit:
-                    # The whole file is held in memory for hashing and upload.
-                    raise BBError("file_too_large", f"待提交文件 {size} 字节，超过 {limit} 字节上限。",
-                                  details={"bytes": size, "limit": limit})
-                if size == 0:
-                    raise BBError("file_empty", "待提交文件为空，未生成预览。")
-                payload = await asyncio.to_thread(path.read_bytes)
-            except OSError as exc:
-                raise BBError("local_io_error", "无法读取待提交文件。") from exc
-            checksum = hashlib.sha256(payload).hexdigest()
+            requested = file_paths if file_paths is not None else [file_path]
+            if (file_paths is not None and file_path) or not requested or any(not path.strip() for path in requested):
+                raise BBError("invalid_file_paths", "请使用 file_path 或 file_paths 提供待提交文件。")
+            paths = [Path(path).expanduser().resolve() for path in requested]
+            if len({path.name.casefold() for path in paths}) != len(paths):
+                raise BBError("duplicate_filename", "附件文件名须各不相同，才能逐个核验回执。")
+            attachments = await asyncio.to_thread(self._read_attachments, paths, self.service.settings.max_upload_bytes)
+            files = [attachment.metadata() for attachment in attachments]
             selected_course, selected_assignment, form, detail = await self._target(course, assignment)
+            starts_new_attempt = bool(form.get("can_start_new_attempt") and not form.get("can_submit"))
+            if not starts_new_attempt:
+                self._validate_attachment_input(form, len(attachments))
             binding = {"identity": self.session.identity, "course_id": selected_course.id,
-                       "assignment_id": selected_assignment.id, "path": str(path),
-                       "sha256": checksum, "comment": comment, "snapshot": _snapshot(form, detail)}
+                       "assignment_id": selected_assignment.id, "files": files,
+                       "comment": comment, "snapshot": _snapshot(form, detail)}
+            legacy = files[0] if file_paths is None else {}
             preview = {
                 "course": selected_course.model_dump(), "assignment": detail.model_dump(),
-                "account_session": self.session.identity[:12], "file_path": str(path),
-                "filename": path.name, "bytes": len(payload), "sha256": checksum,
+                "account_session": self.session.identity[:12], "files": files, **legacy,
                 "comment": comment, "existing_files": form.get("existing_files", []),
                 "existing_attempt_id": form.get("attempt_id"), "can_submit": True,
-                "starts_new_attempt": bool(form.get("can_start_new_attempt") and not form.get("can_submit")),
+                "starts_new_attempt": starts_new_attempt,
                 "submission_url": safe_public_url(form["action"]),
             }
             if not confirm:
@@ -109,10 +147,14 @@ class Submitter:
                 self.pending.pop(preview_token, None)
                 raise BBError("preview_changed", "账号会话、目标、文件、评语或提交条件已变化，请重新预览。")
             return await self._write(selected_course, selected_assignment, form, detail,
-                                     path.name, payload, comment, preview_token, binding["identity"])
+                                     attachments, comment, preview_token, binding["identity"])
 
     async def _write(self, course, assignment, original_form, original_detail,
-                     filename, payload, comment, token, expected_identity):
+                     attachments, comment, token, expected_identity):
+        files = [attachment.metadata() for attachment in attachments]
+        result_fields = {"files": files}
+        if len(files) == 1:
+            result_fields.update(filename=files[0]["filename"], sha256=files[0]["sha256"])
         from playwright.async_api import async_playwright
 
         wrote = False
@@ -175,6 +217,10 @@ class Submitter:
                             or not action.path.startswith("/webapps/assignment/")):
                             raise BBError("unsafe_target", "新尝试的提交表单不在当前作业站点，未上传文件。")
                         original_form = {**form, "previous_attempt_id": previous_attempt}
+                    self._validate_attachment_input(form, len(attachments))
+                    file_input = page.locator(form["file_input"])
+                    if await file_input.count() != 1:
+                        raise BBError("attachment_input_unavailable", "无法定位唯一的附件上传控件。")
                     if comment:
                         comment_selector = form.get("comment_input")
                         if not comment_selector or await page.locator(comment_selector).count() != 1:
@@ -188,9 +234,11 @@ class Submitter:
                         raise BBError("preview_changed", "上传前账号会话发生变化，请重新预览。")
                     self.pending.pop(token, None)  # A token authorizes at most one write attempt.
                     wrote = True  # Setting a file can itself start an AJAX upload.
-                    await page.locator(form["file_input"]).set_input_files({
-                        "name": filename, "mimeType": mimetypes.guess_type(filename)[0] or "application/octet-stream", "buffer": payload,
-                    })
+                    await file_input.set_input_files([
+                        {"name": item.path.name, "buffer": item.payload,
+                         "mimeType": mimetypes.guess_type(item.path.name)[0] or "application/octet-stream"}
+                        for item in attachments
+                    ])
                     if comment:
                         comment_selector = form.get("comment_input")
                         if not comment_selector:
@@ -208,28 +256,28 @@ class Submitter:
                     await page.locator(form["submit_selector"]).click()
                     await page.wait_for_load_state("domcontentloaded")
                     if self.session.identity != expected_identity:
-                        return await self._uncertain(assignment, filename, original_form, payload, expected_identity)
+                        return await self._uncertain(assignment, original_form, attachments, expected_identity)
                     await self.session.update_cookies({"cookies": await context.cookies(), "origins": []})
                     verify_identity = self.session.identity
-                    receipt = await self._verify_receipt(page, course.id, assignment.id, filename, original_form, payload, verify_identity,
-                                                         history_url=assignment.url)
+                    receipt = await self._verify_receipt(page, course.id, assignment.id, original_form,
+                                                         attachments, verify_identity, history_url=assignment.url)
                     if receipt:
-                        return Result(message="作业已提交，已回读并核验提交记录。", data={"submitted": True, "course_id": course.id, "assignment_id": assignment.id, "filename": filename, **receipt})
-                    return await self._uncertain(assignment, filename, original_form, payload, verify_identity)
+                        return Result(message="作业已提交，已回读并核验提交记录。", data={"submitted": True, "course_id": course.id, "assignment_id": assignment.id, **result_fields, **receipt})
+                    return await self._uncertain(assignment, original_form, attachments, verify_identity)
                 finally:
                     await context.close()
                     await browser.close()
         except BBError:
             if not wrote:
                 raise
-            return await self._uncertain(assignment, filename, original_form, payload, expected_identity)
+            return await self._uncertain(assignment, original_form, attachments, expected_identity)
         except Exception as exc:
             if wrote:
-                return await self._uncertain(assignment, filename, original_form, payload, expected_identity)
+                return await self._uncertain(assignment, original_form, attachments, expected_identity)
             raise BBError("browser_unavailable", "提交浏览器未能启动或读取表单。请检查 Chromium 安装及网络，再重新预览。") from exc
 
     @staticmethod
-    def _receipt(info, course_id, assignment_id, filename, before):
+    def _receipt(info, course_id, assignment_id, before):
         correct_target = info.get("course_id") == course_id and info.get("assignment_id") == assignment_id
         expected_attempt = before.get("attempt_id")
         # A preallocated current attempt must complete as that very attempt. A
@@ -240,26 +288,31 @@ class Submitter:
         )
         attempt_matches = attempt_matches and info.get("attempt_id") != before.get("previous_attempt_id")
         return (correct_target and before.get("can_submit") and not before.get("has_receipt")
-                and filename in info.get("existing_files", []) and info.get("has_receipt")
+                and info.get("has_receipt")
                 and attempt_matches)
 
-    async def _verified_info(self, info, course_id, assignment_id, filename, before, payload, identity):
-        if self.session.identity != identity or not self._receipt(info, course_id, assignment_id, filename, before):
+    async def _verified_info(self, info, course_id, assignment_id, before, attachments, identity):
+        if self.session.identity != identity or not self._receipt(info, course_id, assignment_id, before):
             return False
-        expected_hash = hashlib.sha256(payload).hexdigest()
-        for file in info.get("submitted_files", []):
-            if file.get("name") != filename or file.get("attempt_id") != info.get("attempt_id"):
+        expected = {item.path.name: item.sha256 for item in attachments}
+        candidates = [file for file in info.get("submitted_files", [])
+                      if file["attempt_id"] == info["attempt_id"] and file["name"] in expected]
+        if set(expected) != {file["name"] for file in candidates}:
+            return False
+        for file in candidates:
+            if self.session.identity != identity:
+                return False
+            if file["name"] not in expected:
                 continue
             try:
                 response = await self.session.get(file["url"])
-                if self.session.identity == identity and hashlib.sha256(response.content).hexdigest() == expected_hash:
-                    return True
             except BBError:
                 continue
-        return False
+            if hashlib.sha256(response.content).hexdigest() == expected[file["name"]]:
+                del expected[file["name"]]
+        return not expected and self.session.identity == identity
 
-    async def _verify_receipt(self, page, course_id, assignment_id, filename, before, payload, identity,
-                              *, history_url):
+    async def _verify_receipt(self, page, course_id, assignment_id, before, attachments, identity, *, history_url):
         # Read actual history even when the immediate response is a generic success banner.
         info = submission_form(await page.content(), page.url)
         candidates = [history_url, page.url, *info.get("history_links", [])]
@@ -277,21 +330,27 @@ class Submitter:
                 try:
                     response = await self.session.get(url)
                     current = submission_form(response.text, str(response.url))
-                    if await self._verified_info(current, course_id, assignment_id, filename, before, payload, identity):
-                        return {"attempt_id": current.get("attempt_id"), "receipt_id": current.get("receipt_id"), "sha256": hashlib.sha256(payload).hexdigest(), "history_url": safe_public_url(str(response.url))}
+                    if await self._verified_info(current, course_id, assignment_id, before, attachments, identity):
+                        return {"attempt_id": current.get("attempt_id"), "receipt_id": current.get("receipt_id"), "history_url": safe_public_url(str(response.url))}
                 except BBError:
                     continue
         return None
 
-    async def _uncertain(self, assignment, filename, before, payload, identity):
+    async def _uncertain(self, assignment, before, attachments, identity):
         evidence = {}
         try:
             if self.session.identity != identity:
                 raise BBError("session_changed", "提交期间账号会话改变，未使用新账号查询回执。")
             response = await self.session.get(assignment.url)
             current = submission_form(response.text, str(response.url))
-            if await self._verified_info(current, assignment.course_id, assignment.id, filename, before, payload, identity):
-                return Result(message="提交响应未完成，但已回读历史并核验本次提交。", data={"submitted": True, "course_id": assignment.course_id, "assignment_id": assignment.id, "filename": filename, "attempt_id": current.get("attempt_id"), "history_url": safe_public_url(str(response.url))})
+            if await self._verified_info(current, assignment.course_id, assignment.id, before, attachments, identity):
+                files = [item.metadata() for item in attachments]
+                legacy = {"filename": files[0]["filename"], "sha256": files[0]["sha256"]} if len(files) == 1 else {}
+                return Result(message="提交响应未完成，但已回读历史并核验本次提交。",
+                              data={"submitted": True, "course_id": assignment.course_id,
+                                    "assignment_id": assignment.id, "files": files, **legacy,
+                                    "attempt_id": current.get("attempt_id"), "receipt_id": current.get("receipt_id"),
+                                    "history_url": safe_public_url(str(response.url))})
             if self.session.identity == identity:
                 evidence = {key: current.get(key) for key in ("course_id", "assignment_id", "attempt_id", "existing_files", "has_receipt")}
         except BBError:

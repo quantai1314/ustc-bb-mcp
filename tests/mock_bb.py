@@ -26,6 +26,7 @@ class State:
     form_assignment_id: str | None = None
     browser_changed: bool = False
     comment_available: bool = True
+    multiple_files: bool = False
     download_requests: list[dict] = field(default_factory=list)
     allow_new_attempt: bool = False
     new_attempts: int = 0
@@ -61,12 +62,18 @@ class MockBlackboard:
                 if part.path == "/webapps/assignment/download":
                     owner.state.download_requests.append({key: values[0] for key, values in params.items()})
                     accepted = owner.state.accepted
-                    if not accepted or not accepted["files"]:
+                    attachments = {
+                        f"_{index}_1": attachment
+                        for index, attachment in enumerate(accepted["files"], start=30)
+                    } if accepted else {}
+                    attachment = attachments.get(params.get("file_id", [""])[0])
+                    if attachment is None:
                         self.send_html("<h1>Not found</h1>", 404)
                         return
-                    attachment = accepted["files"][0]
                     body = attachment["content"]
-                    if owner.state.behavior == "wrong_attachment_bytes":
+                    if (owner.state.behavior == "wrong_attachment_bytes"
+                        or (owner.state.behavior == "wrong_second_attachment_bytes"
+                            and params.get("file_id") == ["_31_1"])):
                         body = b"Wrong server attachment content with the same filename."
                     elif owner.state.behavior == "old_attempt_same_name":
                         body = b"OLD UNRELATED REPORT from a different attempt."
@@ -164,6 +171,7 @@ class MockBlackboard:
         if self.state.new_attempts:
             initial_attempt = "_21_1"
         comment = '<textarea name="student_commentstext" id="student_commentstext"></textarea>' if self.state.comment_available else ""
+        multiple = " multiple" if self.state.multiple_files else ""
         return f'''<!doctype html><html><head><meta charset="utf-8"></head><body>
         <h1 id="pageTitleText">Upload Assignment: Fictional report</h1>
         <div class="vtbegenerated">{html.escape(instructions)}</div>
@@ -173,13 +181,12 @@ class MockBlackboard:
         <input type="hidden" name="course_id" value="{html.escape(course_id)}">
         <input type="hidden" name="content_id" value="{html.escape(assignment_id)}">
         <input type="hidden" name="attempt_id" value="{initial_attempt}">
-        <input type="file" name="newFile" id="newFile_chooseLocalFile">
+        <input type="file" name="newFile" id="newFile_chooseLocalFile"{multiple}>
         {comment}
         {submit}</form></body></html>'''
 
     def receipt(self, course_id, assignment_id):
         posted = self.state.accepted
-        filename = posted["files"][0]["name"] if posted and posted["files"] else "missing"
         attempt_id = "_20_1"
         if self.state.new_attempts and self.state.behavior not in {"new_attempt_old_history", "resubmit_old_receipt"}:
             attempt_id = "_21_1"
@@ -188,9 +195,16 @@ class MockBlackboard:
         elif self.state.behavior in {"old_attempt_same_name", "old_attempt_identical_bytes"}:
             attempt_id = "_9_1"
         confirmation = "" if self.state.behavior == "success_same_attempt" else '<span id="confirmationNumber">MOCK-RECEIPT-001</span>'
-        href = "/webapps/assignment/download?" + urlencode({
-            "course_id": course_id, "attempt_id": attempt_id, "file_id": "_30_1", "fileName": filename,
-        })
+        links = []
+        files = posted["files"] if posted else []
+        if self.state.behavior == "missing_second_attachment":
+            files = files[:1]
+        for index, attachment in enumerate(files, start=30):
+            filename = attachment["name"]
+            href = "/webapps/assignment/download?" + urlencode({
+                "course_id": course_id, "attempt_id": attempt_id, "file_id": f"_{index}_1", "fileName": filename,
+            })
+            links.append(f'<a href="{html.escape(href)}">{html.escape(filename)}</a>')
         new_attempt = ""
         if self.state.allow_new_attempt and self.state.enabled:
             target = "/webapps/assignment/uploadAssignment?" + urlencode({
@@ -205,7 +219,7 @@ class MockBlackboard:
         <input type="hidden" name="course_id" value="{html.escape(course_id)}">
         <input type="hidden" name="content_id" value="{html.escape(assignment_id)}">
         <input type="hidden" name="attempt_id" value="{attempt_id}">
-        <div id="submittedFiles"><a href="{html.escape(href)}">{html.escape(filename)}</a></div>
+        <div id="submittedFiles">{"".join(links)}</div>
         {confirmation}
         {new_attempt}
         <p>Submission received.</p></body></html>'''

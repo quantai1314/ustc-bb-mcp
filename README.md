@@ -88,7 +88,7 @@ uv run ustc-bb-mcp login --browser
 | `bb_list_assignments(course)` | 查询作业、测试入口、截止日期及可确认的状态；`course="all"` 查询全部课程 |
 | `bb_assignment_details(course, keyword="", download=False)` | 查询作业完整要求、附件列表、状态及可见成绩；设 `download=True` 才会把附件下载到本机 |
 | `bb_announcements(course, limit=8)` | 读取公告；`course="all"` 查询全部课程 |
-| `bb_submit_assignment(course, assignment, file_path, comment="", confirm=False, preview_token="")` | 为单个标准文件作业生成提交预览，再凭预览令牌确认提交 |
+| `bb_submit_assignment(course, assignment, file_path="", comment="", confirm=False, preview_token="", file_paths=None)` | 为个人标准作业预览全部附件，再凭预览令牌一次提交 |
 
 课程与作业支持准确 ID、完整名称或唯一名称关键词。命中多项时会返回候选，不会自动选择第一项；后续调用请使用准确 ID。
 
@@ -113,11 +113,11 @@ uv run ustc-bb-mcp login --browser
 
 ### 提交作业
 
-提交工具只处理 Blackboard 标准文件作业，上传一个本地文件并可附评语。测试、考试、自动答题及教师端操作不在此工具支持范围内。
+提交工具支持 Blackboard 个人标准文件作业。用 file_paths（路径列表）在一次尝试中上传多个附件，例如 ZIP 和 PDF。旧调用仍可用 file_path 上传单个文件。这两个参数择一填写，附件文件名须各不相同。工具会在一次预览中列出所有附件。
 
-1. 使用 `confirm=False` 调用，检查返回的账号会话、课程、作业、已有提交、文件路径、大小、SHA-256、评语和平台允许的提交条件。已交且允许重交时，`starts_new_attempt=true` 表示确认后会创建新尝试。预览阶段不创建尝试、不上传文件，也不点击开始测试或提交按钮。
+1. 使用 `confirm=False` 调用，检查返回的账号会话、课程、作业、已有提交、每个附件的路径、大小和 SHA-256、评语和平台允许的提交条件。已交且允许重交时，`starts_new_attempt=true` 表示确认后会创建新尝试。预览阶段不创建尝试、不上传文件，也不点击开始测试或提交按钮。
 2. 用户确认具体目标和文件后，使用相同参数、`confirm=True` 及返回的 `preview_token` 调用。令牌 10 分钟内有效，并绑定账号会话、目标、文件内容、评语和提交条件；文件或目标改变时需要重新预览。重交会先创建新尝试，再核对新表单后上传。
-3. 工具提交后有限次数只读回查提交历史，并重新下载提交附件核对 SHA-256；只有目标、尝试记录及附件内容核验通过才报告成功。若表单预先分配了尝试 ID，回读必须对应同一次尝试，旧尝试不能证明重交成功。回查不会重放 `newAttempt` 或提交动作。平台另换尝试 ID、附件无法回读等无法证明的情况返回“结果待确认”，应查看 BB 网页，不要立即重复提交。
+3. 工具提交后有限次数只读回查提交历史，并重新下载同一次尝试中的全部附件，逐个核对 SHA-256。目标、尝试记录及每个附件核验通过后才报告成功。若表单预先分配了尝试 ID，回读必须对应同一次尝试，旧尝试不能证明重交成功。回查不会重放 `newAttempt` 或提交动作。平台另换尝试 ID、附件无法回读等无法证明的情况返回“结果待确认”，应查看 BB 网页，不要立即重复提交。
 
 开发和演示阶段不会自行向真实课程提交。需要实际提交验证时，应由用户明确指定作业和文件，并通过上述预览确认流程。
 

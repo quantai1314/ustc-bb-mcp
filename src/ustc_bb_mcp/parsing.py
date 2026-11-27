@@ -442,6 +442,7 @@ def submission_form(html: str, url: str) -> dict:
     return {
         "action": action, "form_id": form.get("id") if form else None,
         "file_input": _selector(files[0], "input") if files else None,
+        "file_input_multiple": bool(files and files[0].has_attr("multiple")),
         "file_inputs": [_selector(el, "input") for el in files],
         "comment_input": _selector(comment, "textarea"),
         "submit_name": submit.get("name") if submit else None,

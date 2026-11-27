@@ -31,6 +31,7 @@ async def test_handshake_schema_calls_and_structured_error(tmp_path):
         assert set(tools) == TOOLS
         assert tools["bb_submit_assignment"].input_schema["properties"]["confirm"]["default"] is False
         assert "preview_token" in tools["bb_submit_assignment"].input_schema["properties"]
+        assert "file_paths" in tools["bb_submit_assignment"].input_schema["properties"]
         assert tools["bb_list_courses"].output_schema is not None
         for name in ("bb_login", "bb_status", "bb_list_courses"):
             result = await client.call_tool(name)

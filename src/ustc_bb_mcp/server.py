@@ -95,10 +95,11 @@ def create_server(settings: Settings | None = None, *, session=None) -> MCPServe
         return await run(service.announcements(course, limit))
 
     @mcp.tool(annotations=SUBMIT)
-    async def bb_submit_assignment(course: str, assignment: str, file_path: str,
+    async def bb_submit_assignment(course: str, assignment: str, file_path: str = "",
                                    comment: str = "", confirm: bool = False,
-                                   preview_token: str = "") -> Result:
-        """单文件标准作业提交。默认只读预览；向用户展示目标与文件并确认后，携原参数及10分钟内的preview_token设置confirm=true。测试和小组作业不支持，不自动重试写入。"""
-        return await run(submitter.submit(course, assignment, file_path, comment, confirm, preview_token))
+                                   preview_token: str = "", file_paths: list[str] | None = None) -> Result:
+        """提交个人标准文件作业。file_paths 为一个或多个附件路径，file_path 兼容旧版单文件调用，二者择一。先预览并核对全部附件，再携相同参数和有效令牌设置 confirm=true。"""
+        return await run(submitter.submit(course, assignment, file_path, comment, confirm, preview_token,
+                                          file_paths=file_paths))
 
     return mcp

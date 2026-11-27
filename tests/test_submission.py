@@ -1,5 +1,6 @@
 """Real Chromium + loopback HTTP tests; these never submit to a real BB site."""
 
+import hashlib
 from types import SimpleNamespace
 
 import httpx
@@ -120,6 +121,58 @@ async def test_real_chromium_upload_redirect_and_verified_history(rig):
     assert len(rig.server.state.posts) == 1
 
 
+@pytest.fixture
+def multi_paths(rig):
+    rig.server.state.multiple_files = True
+    second = rig.path.with_name("fictional-source.zip")
+    second.write_bytes(b"Fictional second attachment.")
+    return [str(rig.path), str(second)]
+
+
+@pytest.mark.parametrize("behavior", ["success", "missing_second_attachment", "wrong_second_attachment_bytes"])
+async def test_multiple_attachments_share_one_attempt_and_each_must_verify(rig, multi_paths, behavior):
+    rig.server.state.behavior = behavior
+    args = {"course": "_1_1", "assignment": "_2_1", "file_paths": multi_paths}
+    planned = await rig.submitter.submit(**args)
+    assert planned.ok and not rig.server.state.posts
+    assert [item["file_path"] for item in planned.data["files"]] == multi_paths
+    token = planned.data["preview_token"]
+    result = await rig.submitter.submit(**args, confirm=True, preview_token=token)
+    assert len(rig.server.state.posts) == 1
+    uploaded = rig.server.state.posts[0]["files"]
+    assert [item["filename"] for item in planned.data["files"]] == [item["name"] for item in uploaded]
+    assert [item["sha256"] for item in planned.data["files"]] == [
+        hashlib.sha256(item["content"]).hexdigest() for item in uploaded
+    ]
+    if behavior == "success":
+        assert result.ok and result.data["submitted"] is True
+        assert result.data["files"] == planned.data["files"]
+        downloads = rig.server.state.download_requests
+        assert {item["file_id"] for item in downloads} == {"_30_1", "_31_1"}
+        assert {item["attempt_id"] for item in downloads} == {result.data["attempt_id"]}
+    else:
+        assert not result.ok and result.error["code"] == "submission_unknown"
+    assert token not in rig.submitter.pending
+
+
+async def test_changing_second_attachment_invalidates_preview(rig, multi_paths):
+    args = {"course": "_1_1", "assignment": "_2_1", "file_paths": multi_paths}
+    token = (await rig.submitter.submit(**args)).data["preview_token"]
+    rig.path.with_name("fictional-source.zip").write_bytes(b"Changed attachment.")
+    with pytest.raises(BBError) as error:
+        await rig.submitter.submit(**args, confirm=True, preview_token=token)
+    assert error.value.code == "preview_changed"
+    assert not rig.server.state.posts
+
+
+async def test_single_file_input_rejects_multiple_attachments_in_preview(rig, multi_paths):
+    rig.server.state.multiple_files = False
+    with pytest.raises(BBError) as error:
+        await rig.submitter.submit("_1_1", "_2_1", file_paths=multi_paths)
+    assert error.value.code == "attachment_input_unavailable"
+    assert not rig.server.state.posts
+
+
 async def test_same_attempt_transitions_to_submitted_without_separate_receipt_id(rig):
     rig.server.state.behavior = "success_same_attempt"
     token = (await preview(rig)).data["preview_token"]
@@ -150,8 +203,9 @@ async def test_receipt_read_never_replays_new_attempt_get(rig):
         return rig.server.receipt("_1_1", "_2_1")
 
     page = SimpleNamespace(url=rig.server.url() + "&action=newAttempt", content=content)
-    receipt = await rig.submitter._verify_receipt(page, "_1_1", "_2_1", rig.path.name,
-                                                 before, rig.path.read_bytes(), rig.session.identity,
+    attachments = rig.submitter._read_attachments([rig.path], 1024)
+    receipt = await rig.submitter._verify_receipt(page, "_1_1", "_2_1", before,
+                                                 attachments, rig.session.identity,
                                                  history_url=rig.server.url())
     assert receipt["attempt_id"] == "_20_1"
     assert rig.server.state.new_attempts == 0 and rig.server.state.posts == []
